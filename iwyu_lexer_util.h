@@ -1,4 +1,4 @@
-//===--- iwyu_lexer_utils.h - clang-lexer utilities for iwyu --------------===//
+//===--- iwyu_lexer_util.h - clang-lexer utilities for iwyu ---------------===//
 //
 //                     The LLVM Compiler Infrastructure
 //
@@ -7,8 +7,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef INCLUDE_WHAT_YOU_USE_IWYU_LEXER_UTILS_H_
-#define INCLUDE_WHAT_YOU_USE_IWYU_LEXER_UTILS_H_
+#ifndef INCLUDE_WHAT_YOU_USE_IWYU_LEXER_UTIL_H_
+#define INCLUDE_WHAT_YOU_USE_IWYU_LEXER_UTIL_H_
 
 #include <string>                       // for string
 
@@ -63,15 +63,6 @@ clang::SourceLocation GetLocationAfter(
     clang::SourceLocation start_loc, const string& needle,
     const CharacterDataGetterInterface& data_getter);
 
-// Returns the include-name as written, including <>'s and ""'s.
-// Resolved computed includes first, so given
-//    #define INC  <stdio.h>
-//    #include INC
-// If include_loc points to the second INC, we'll return '<stdio.h>'.
-string GetIncludeNameAsWritten(
-    clang::SourceLocation include_loc,
-    const CharacterDataGetterInterface& data_getter);
-
 // Get the text of a given token.
 string GetTokenText(const clang::Token& token,
                     const CharacterDataGetterInterface& data_getter);
@@ -85,4 +76,4 @@ clang::tok::TokenKind GetNextMacroTokenKind(
 
 }  // namespace include_what_you_use
 
-#endif  // INCLUDE_WHAT_YOU_USE_IWYU_LEXER_UTILS_H_
+#endif  // INCLUDE_WHAT_YOU_USE_IWYU_LEXER_UTIL_H_

@@ -712,33 +712,61 @@ def _CalculateLineTypesAndKeys(file_lines, iwyu_record):
   seen_types = set()
   in_c_style_comment = False
   in_allman_or_mixed_namespace = False
+  line_buffer = []
+
+  def set_type(line_info, type_):
+    """ Sets the type of line_info to type_. For spliced lines, sets the type
+    also for all preceding, buffered lines (they can only be classified when we
+    see the last one).
+    """
+    for buffered_line_info in line_buffer:
+      buffered_line_info.type = type_
+    line_info.type = type_
+
+  def build_logical_line(line_info):
+    """ Rejoins spliced lines from line buffer, removing \ continuation chars.
+    """
+    text_lines = [li.line.rstrip("\\\r\n") for li in line_buffer]
+    return "".join(text_lines) + line_info.line
+
   for line_info in file_lines:
-    if line_info.line is None:
+    # Fast track for empty lines.
+    if not line_info.line:
       line_info.type = None
-    elif _C_COMMENT_START_RE.match(line_info.line):
+      continue
+
+    # Spliced lines are buffered.
+    if line_info.line.rstrip().endswith('\\'):
+      line_buffer.append(line_info)
+      continue
+
+    # All other lines can form a logical line (potentially with their spliced
+    # precedents).
+    logical_line = build_logical_line(line_info)
+    if _C_COMMENT_START_RE.match(logical_line):
       # Note: _C_COMMENT_START_RE only matches a comment at the start
       # of a line.  Comments in the middle of a line are ignored.
       # This can cause problems with multi-line comments that start
       # in the middle of the line, but that's hopefully quite rare.
       # TODO(csilvers): check for that case.
-      m = _C_COMMENT_END_RE.match(line_info.line)
+      m = _C_COMMENT_END_RE.match(logical_line)
       if not m:             # comment continues onto future lines
-        line_info.type = _COMMENT_LINE_RE
+        set_type(line_info, _COMMENT_LINE_RE)
         in_c_style_comment = True
       elif not m.group(1):  # comment extends across entire line (only)
-        line_info.type = _COMMENT_LINE_RE
+        set_type(line_info, _COMMENT_LINE_RE)
       else:                 # comment takes only part of line, treat as content
         # TODO(csilvers): this mis-diagnoses lines like '/*comment*/class Foo;'
-        line_info.type = None
-    elif in_c_style_comment and _C_COMMENT_END_RE.match(line_info.line):
-      line_info.type = _COMMENT_LINE_RE
+        set_type(line_info, None)
+    elif in_c_style_comment and _C_COMMENT_END_RE.match(logical_line):
+      set_type(line_info, _COMMENT_LINE_RE)
       in_c_style_comment = False
     elif in_c_style_comment:
-      line_info.type = _COMMENT_LINE_RE
+      set_type(line_info, _COMMENT_LINE_RE)
     elif (in_allman_or_mixed_namespace and
-          _NAMESPACE_CONTINUE_ALLMAN_MIXED_RE.match(line_info.line)):
+          _NAMESPACE_CONTINUE_ALLMAN_MIXED_RE.match(logical_line)):
       in_allman_or_mixed_namespace = False
-      line_info.type = _NAMESPACE_CONTINUE_ALLMAN_MIXED_RE
+      set_type(line_info, _NAMESPACE_CONTINUE_ALLMAN_MIXED_RE)
     else:
       for type_re in _LINE_TYPES:
         # header-guard-define-re has a two-part decision criterion: it
@@ -747,9 +775,9 @@ def _CalculateLineTypesAndKeys(file_lines, iwyu_record):
         # and fix it up later in _MarkHeaderGuardIfPresent().
         if type_re in (_HEADER_GUARD_DEFINE_RE,):
           continue
-        m = type_re.match(line_info.line)
+        m = type_re.match(logical_line)
         if m:
-          line_info.type = type_re
+          set_type(line_info, type_re)
           if type_re == _INCLUDE_RE:
             line_info.key = m.group(1)   # get the 'key' for the #include.
           elif type_re in (_NAMESPACE_START_ALLMAN_RE,
@@ -758,8 +786,10 @@ def _CalculateLineTypesAndKeys(file_lines, iwyu_record):
             in_allman_or_mixed_namespace = True
           break
       else:    # for/else
-        line_info.type = None   # means we didn't match any re
+        set_type(line_info, None)   # means we didn't match any re
 
+
+    line_buffer.clear()
     line_info.is_first_line_of_this_type = (line_info.type not in seen_types)
     seen_types.add(line_info.type)
 
@@ -792,8 +822,8 @@ def _CalculateLineTypesAndKeys(file_lines, iwyu_record):
                              % (iwyu_record.filename, line_number))
     elif file_lines[line_number].type not in (_INCLUDE_RE,
                                               _FORWARD_DECLARE_RE):
-      raise FixIncludesError('iwyu line number %s:%d (%s) is not'
-                             ' an #include or forward declare'
+      raise FixIncludesError('iwyu line number %s:%d (%s) is not an'
+                             ' #include or forward declare'
                              % (iwyu_record.filename, line_number,
                                 file_lines[line_number].line))
 
@@ -1712,6 +1742,75 @@ def _GetLineKind(file_line, filename, separate_project_includes,
     return None
 
 
+# Line types that do not count as code when deciding where a new
+# forward-declare may go.
+_NON_CODE_LINE_TYPES = (_BLANK_LINE_RE, _COMMENT_LINE_RE,
+                        _HEADER_GUARD_RE, _HEADER_GUARD_DEFINE_RE,
+                        _PRAGMA_ONCE_LINE_RE,
+                        _IF_RE, _ELSE_RE, _ENDIF_RE,
+                        _PRAGMA_PUSH_LINE_RE, _PRAGMA_POP_LINE_RE)
+
+
+def _ForwardDeclareReorderSpans(file_lines, good_reorder_spans):
+  """Returns the subset of good_reorder_spans a forward-declare may go in.
+
+  A new forward-declare must come before the code that needs it.  When
+  there is no forward-declare span yet, _FirstReorderSpanWith falls back
+  on an #include span, which may be after all the code: headers often end
+  with an #include of their template definitions, e.g.
+  '#include "foo_impl.tpp"'.  A forward-declare added there is useless
+  and iwyu asks for it again on the next run.
+
+  So, in a header file that has a span after all its code, keep only the
+  spans that end before the first code line.  If none remain,
+  _FirstReorderSpanWith inserts right after the header guard.  (Spans
+  between code lines are not safe either: they may be inside an enum,
+  class or extern "C" body.)
+
+  A file is a header if it has #pragma once or a header guard.  The
+  insertion after the header guard skips the line after the guard,
+  assuming it is the guard's #define; if it is not a one-line #define
+  (e.g. a whole-file '#ifdef __cplusplus' was taken for the guard), the
+  spans are returned unchanged.  They are also returned unchanged for
+  other files, files with no code, and files with no span after the
+  code.
+
+  Arguments:
+    file_lines: an array of LineInfo objects with .type and
+       .reorder_span filled in.
+    good_reorder_spans: a sorted list of reorder_spans to consider.
+
+  Returns:
+    A sorted list of [start_line, end_line) reorder_spans.
+  """
+  is_header = False
+  for line_number, line_info in enumerate(file_lines):
+    if line_info.deleted:
+      continue
+    if line_info.type == _PRAGMA_ONCE_LINE_RE:
+      is_header = True
+    elif line_info.type == _HEADER_GUARD_RE:
+      # A header guard always has an #endif after it, so this is in range.
+      next_line = file_lines[line_number + 1]
+      if (next_line.type != _HEADER_GUARD_DEFINE_RE or
+          next_line.line.rstrip().endswith('\\')):
+        return good_reorder_spans
+      is_header = True
+  if not is_header:
+    return good_reorder_spans
+
+  code_lines = [line_number
+                for (line_number, line_info) in enumerate(file_lines)
+                if (not line_info.deleted and
+                    line_info.reorder_span is None and
+                    line_info.type not in _NON_CODE_LINE_TYPES)]
+  if not code_lines:
+    return good_reorder_spans
+  if all(span[1] <= code_lines[-1] for span in good_reorder_spans):
+    return good_reorder_spans
+  return [span for span in good_reorder_spans if span[1] <= code_lines[0]]
+
+
 def _FirstReorderSpanWith(file_lines, good_reorder_spans, kind, filename,
                           flags):
   """Returns [start_line,end_line) of 1st reorder_span with a line of kind kind.
@@ -1734,7 +1833,9 @@ def _FirstReorderSpanWith(file_lines, good_reorder_spans, kind, filename,
      using Foo::Bar;
      class Bang;
   We want to make sure to put 'namespace Foo { class Bar; }'
-  *before* the using line!
+  *before* the using line!  Likewise, a forward-declare never goes in
+  an #include span that comes after all the code of a header file (see
+  _ForwardDeclareReorderSpans).
 
   kind is one of the following enums, with examples:
      _ALWAYS_FIRST_INCLUDE_KIND: #include "a.h", via --always_first_include=a.h
@@ -1768,6 +1869,10 @@ def _FirstReorderSpanWith(file_lines, good_reorder_spans, kind, filename,
                   _C_SYSTEM_INCLUDE_KIND, _CXX_SYSTEM_INCLUDE_KIND,
                   _NONSYSTEM_INCLUDE_KIND, _PROJECT_INCLUDE_KIND,
                   _FORWARD_DECLARE_KIND), kind
+  if kind == _FORWARD_DECLARE_KIND:
+    good_reorder_spans = _ForwardDeclareReorderSpans(file_lines,
+                                                     good_reorder_spans)
+
   # Figure out where the first 'contentful' line is (after the first
   # 'good' span, so we skip past header guards and the like).  Basically,
   # the first contentful line is a line not in any reorder span.

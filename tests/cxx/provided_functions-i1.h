@@ -1,4 +1,4 @@
-//===--- c.h - iwyu test --------------------------------------------------===//
+//===--- provided_functions-i1.h - test input file for iwyu ---------------===//
 //
 //                     The LLVM Compiler Infrastructure
 //
@@ -7,8 +7,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-#pragma once
+#include "tests/cxx/provided_functions-i2.h"
 
-#include <array>
-
-std::array<int, 3> getIntArray();
+void DifferentFileFunction(Indirect);

@@ -57,12 +57,9 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLForwardCompat.h"
 #include "llvm/ADT/StringExtras.h"
-#include "llvm/ADT/StringRef.h"
-#include "llvm/ADT/iterator_range.h"
 #include "llvm/Support/Casting.h"
 
 // TODO: Clean out pragmas as IWYU improves.
-// IWYU pragma: no_include "clang/Basic/CustomizableOptional.h"
 // IWYU pragma: no_include <tuple>
 
 using clang::ASTContext;
@@ -183,6 +180,7 @@ using llvm::raw_string_ostream;
 using llvm::to_underlying;
 using llvm::zip_equal;
 using std::function;
+using std::optional;
 using std::pair;
 using std::regex;
 using std::regex_replace;
@@ -380,6 +378,15 @@ bool IsNodeInsideCXXMethodBody(const ASTNode* ast_node) {
     if (const CXXMethodDecl* method_decl =
         ast_node->GetParentAs<CXXMethodDecl>()) {
       if (ast_node->ContentIs(method_decl->getBody())) {
+        return true;
+      }
+    }
+    // The body of a friend function defined in its class is complete-class
+    // context too, like a method body.
+    if (const FunctionDecl* fn_decl = ast_node->GetParentAs<FunctionDecl>()) {
+      if (fn_decl->getFriendObjectKind() != Decl::FOK_None &&
+          fn_decl->getLexicalDeclContext()->isRecord() &&
+          ast_node->ContentIs(fn_decl->getBody())) {
         return true;
       }
     }
@@ -893,7 +900,6 @@ const TagDecl* GetTagDefinition(const Decl* decl) {
           ClassTemplatePartialSpecializationDecl*>()) {
         // decl would be instantiated from a template partial
         // specialization.
-        CHECK_(partial_spec_decl->hasDefinition());
         return partial_spec_decl->getDefinition();
       } else if (const ClassTemplateDecl* tpl_decl =
                  specialized_decl.dyn_cast<ClassTemplateDecl*>()) {
@@ -1570,6 +1576,15 @@ unsigned GetTplParamNumberWithoutPack(const TemplateDecl* tpl) {
   return params->hasParameterPack() ? size - 1 : size;
 }
 
+optional<unsigned> GetNumWrittenTplArgs(ArrayRef<TemplateArgument> args) {
+  if (any_of(args, [](const TemplateArgument& arg) {
+        return arg.isPackExpansion();
+      })) {
+    return std::nullopt;
+  }
+  return args.size();
+}
+
 bool IsStdNonProvidingTypedef(const TypedefNameDecl* decl) {
   string name = GetWrittenQualifiedNameAsString(decl, /*with_fn_args=*/false);
   // clang-format off
@@ -1637,10 +1652,16 @@ bool IsQualifiedName(const Type* type) {
 }
 
 const Type* GetTypeOf(const Expr* expr) {
+  expr = expr->IgnoreParenImpCasts();
   if (const auto* decl_ref_expr = dyn_cast<DeclRefExpr>(expr))
     return decl_ref_expr->getDecl()->getType().getTypePtr();
   if (const auto* cast_expr = dyn_cast<ExplicitCastExpr>(expr))
     return cast_expr->getTypeAsWritten().getTypePtr();
+  if (const auto* construct = dyn_cast<CXXConstructExpr>(expr)) {
+    // Handling of implicit construction.
+    if (construct->getNumArgs() == 1)
+      return GetTypeOf(construct->getArg(0));
+  }
   return expr->getType().getTypePtr();
 }
 
@@ -2309,9 +2330,7 @@ const Type* TypeOfParentIfMethod(const CallExpr* expr) {
   // DeclRefExpr if we're a static class method or an overloaded operator.
   const Expr* callee_expr = expr->getCallee()->IgnoreParenCasts();
   if (const MemberExpr* member_expr = DynCastFrom(callee_expr)) {
-    // TODO(bolshakov): IgnoreParenImpCasts instead of IgnoreImpCasts?
-    const Type* class_type =
-        GetTypeOf(member_expr->getBase()->IgnoreImpCasts());
+    const Type* class_type = GetTypeOf(member_expr->getBase());
     // For class->member(), class_type is a pointer.
     return RemovePointersAndReferencesAsWritten(class_type);
   } else if (const DeclRefExpr* ref_expr = DynCastFrom(callee_expr)) {

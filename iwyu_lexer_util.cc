@@ -1,4 +1,4 @@
-//===--- iwyu_lexer_utils.cc - clang-lexer utilities for iwyu -------------===//
+//===--- iwyu_lexer_util.cc - clang-lexer utilities for iwyu --------------===//
 //
 //                     The LLVM Compiler Infrastructure
 //
@@ -7,7 +7,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "iwyu_lexer_utils.h"
+#include "iwyu_lexer_util.h"
 
 #include <cstring>
 #include <string>
@@ -66,24 +66,6 @@ SourceLocation GetLocationAfter(
   if (!needle_loc)
     return SourceLocation();   // invalid source location
   return start_loc.getLocWithOffset(needle_loc - data + needle.length());
-}
-
-string GetIncludeNameAsWritten(
-    SourceLocation include_loc,
-    const CharacterDataGetterInterface& data_getter) {
-  const string data = GetSourceTextUntilEndOfLine(include_loc, data_getter).str();
-  if (data.empty())
-    return data;
-  string::size_type endpos = string::npos;
-  if (data[0] == '<') {
-    endpos = data.find('>', 1);
-  } else if (data[0] == '"') {
-    endpos = data.find('"', 1);
-  } else {
-    CHECK_UNREACHABLE_("Unexpected token being #included");
-  }
-  CHECK_(endpos != string::npos && "No end-character found for #include");
-  return data.substr(0, endpos+1);
 }
 
 // Get the text of a given token.

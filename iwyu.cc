@@ -92,6 +92,7 @@
 #include <cstdlib>                      // for atoi, exit
 #include <map>                          // for map, swap, etc
 #include <memory>                       // for unique_ptr
+#include <optional>                     // for optional
 #include <set>                          // for set, set<>::iterator, swap
 #include <string>                       // for string, operator+, etc
 #include <utility>                      // for pair
@@ -132,6 +133,7 @@
 #include "iwyu_ast_util.h"
 #include "iwyu_cache.h"
 #include "iwyu_globals.h"
+#include "iwyu_include_picker.h"
 #include "iwyu_location_util.h"
 #include "iwyu_output.h"
 #include "iwyu_port.h"  // for CHECK_
@@ -145,12 +147,6 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Support/Casting.h"
-
-// TODO: Clean out pragmas as IWYU improves.
-// IWYU pragma: no_include "clang/AST/Redeclarable.h"
-// IWYU pragma: no_include "clang/AST/StmtIterator.h"
-// IWYU pragma: no_include "clang/Basic/CustomizableOptional.h"
-// IWYU pragma: no_include "llvm/ADT/iterator.h"
 
 namespace clang {
 class FriendDecl;
@@ -167,9 +163,11 @@ namespace include_what_you_use {
 // $ grep "using clang":: iwyu.cc | cut -b14- | tr -d ";" | while read t; do grep -q "[^:]$t" iwyu.cc || echo $t; done
 using clang::ASTConsumer;
 using clang::ASTContext;
+using clang::AbstractConditionalOperator;
 using clang::ArraySubscriptExpr;
 using clang::ArrayType;
 using clang::Attr;
+using clang::AutoType;
 using clang::AutoTypeLoc;
 using clang::BinaryOperator;
 using clang::BinaryOperatorKind;
@@ -206,6 +204,7 @@ using clang::ElaboratedTypeKeyword;
 using clang::EnumConstantDecl;
 using clang::EnumDecl;
 using clang::EnumType;
+using clang::ExplicitCastExpr;
 using clang::ExplicitInstantiationDecl;
 using clang::Expr;
 using clang::ExprResult;
@@ -271,7 +270,9 @@ using clang::TypedefDecl;
 using clang::TypedefNameDecl;
 using clang::TypedefType;
 using clang::UnaryExprOrTypeTraitExpr;
+using clang::UnaryOperator;
 using clang::UnresolvedLookupExpr;
+using clang::UnresolvedMemberExpr;
 using clang::UnresolvedSet;
 using clang::UserDefinedLiteral;
 using clang::UsingDecl;
@@ -289,6 +290,7 @@ using llvm::dyn_cast_or_null;
 using llvm::errs;
 using llvm::isa;
 using std::map;
+using std::optional;
 using std::set;
 using std::string;
 using std::swap;
@@ -753,8 +755,7 @@ class BaseAstVisitor : public RecursiveASTVisitor<Derived> {
     // first one that's a class, and associate the function with that.
     if (!parent_type) {
       if (const Expr* first_argument = GetFirstClassArgument(expr))
-        parent_type = GetTypeOf(first_argument->IgnoreImpCasts());
-      // TODO(bolshakov): IgnoreParenImpCasts instead of IgnoreImpCasts?
+        parent_type = GetTypeOf(first_argument);
     }
     return this->getDerived().HandleFunctionCall(expr->getDirectCallee(),
                                                  parent_type, expr);
@@ -1533,6 +1534,10 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     if (const auto* method = dyn_cast<CXXMethodDecl>(decl))
       providing_decl = GetFromLeastDerived(method);
     const Type* return_type = providing_decl->getReturnType().getTypePtr();
+    if (isa<AutoType>(return_type))
+      return {GetCanonicalType(return_type)};
+    if (return_type->isPointerOrReferenceType())
+      return set<const Type*>{};
     return GetProvidedTypes(return_type, GetLocation(providing_decl));
   }
 
@@ -1840,12 +1845,10 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     if (CanIgnoreCurrentASTNode())
       return true;
 
-    if (const Type* type = GetTypeOf(stmt->getRangeInit())) {
-      ReportTypeUse(CurrentLoc(), type, DerefKind::RemoveRefs);
+    ReportExprUse(CurrentLoc(), stmt->getRangeInit(), DerefKind::RemoveRefs);
 
-      // TODO: We should probably find a way to require inclusion of any
-      // argument-dependent begin/end declarations.
-    }
+    // TODO: We should probably find a way to require inclusion of any
+    // argument-dependent begin/end declarations.
 
     return true;
   }
@@ -1866,8 +1869,15 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
   bool VisitCastExpr(CastExpr* expr) {
     if (CanIgnoreCurrentASTNode())
       return true;
-    const Type* from_type = GetTypeOf(expr->getSubExprAsWritten());
-    const Type* to_type = GetTypeOf(expr);
+    const Expr* sub_expr = expr->getSubExprAsWritten();
+    const Type* from_type = GetTypeOf(sub_expr);
+    const Type* to_type = [expr] {
+      if (const auto* expl_cast_expr = dyn_cast<ExplicitCastExpr>(expr))
+        return expl_cast_expr->getTypeAsWritten().getTypePtr();
+      return expr->getType().getTypePtr();
+    }();
+    ValueSaver<set<const Type*>> blocked_types_guard =
+        ScopedAdditionalBlockedTypes(GetProvidedByExpr(sub_expr));
 
     // If this cast requires a user-defined conversion of the from-type, look up
     // its return type so we can see through up/down-casts via such conversions.
@@ -1977,13 +1987,11 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
 
       // Kinds that cast up or down an inheritance hierarchy.
       case clang::CK_BaseToDerived:
-      case clang::CK_BaseToDerivedMemberPointer:
         // Just 'to' type is enough: full type for derived gets base type too.
         required_full_types.push_back(to_type);
         break;
       case clang::CK_DerivedToBase:
       case clang::CK_UncheckedDerivedToBase:
-      case clang::CK_DerivedToBaseMemberPointer:
         // Just 'from' type is enough: full type for derived gets base type too.
         required_full_types.push_back(from_type);
 
@@ -2002,6 +2010,18 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
         required_full_types.push_back(from_type);
         required_full_types.push_back(to_type);
         break;
+      case clang::CK_DerivedToBaseMemberPointer: {
+        const auto* der_mp_type = from_type->castAs<MemberPointerType>();
+        // TODO(bolshakov): IWYU should probably detect types provided by
+        // member pointer type aliases.
+        required_full_types.push_back(der_mp_type->getQualifier().getAsType());
+        break;
+      }
+      case clang::CK_BaseToDerivedMemberPointer: {
+        const auto* der_mp_type = to_type->castAs<MemberPointerType>();
+        required_full_types.push_back(der_mp_type->getQualifier().getAsType());
+        break;
+      }
     }
 
     for (const Type* type : required_full_types)
@@ -2018,9 +2038,7 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     if (CanIgnoreCurrentASTNode())
       return true;
 
-    const Expr* base_expr = expr->getBase()->IgnoreParenImpCasts();
-    const Type* base_type = GetTypeOf(base_expr);
-    CHECK_(base_type && "Member's base does not have a type?");
+    const Expr* base_expr = expr->getBase();
     // Technically, we should say the type is being used at the
     // location of base_expr.  That may be a different file than us in
     // cases like MACRO.b().  However, while one can imagine
@@ -2031,7 +2049,26 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     // that's responsible for its type or not, we just assume it is.
     // TODO(csilvers): fix when we can determine what the macro-text
     // is responsible for and what we're responsible for.
-    ReportTypeUse(CurrentLoc(), base_type, DerefKind::RemoveRefsAndPtr);
+    ReportExprUse(CurrentLoc(), base_expr, DerefKind::RemoveRefsAndPtr);
+    return true;
+  }
+
+  // A call to a member template with dependent template arguments, such as
+  // 'c.f<T>()' or 'c.f(t)' in a template, stays an UnresolvedMemberExpr until
+  // instantiation, even when the type of 'c' is already known. The member
+  // access needs that type complete, as for a MemberExpr.
+  bool VisitUnresolvedMemberExpr(UnresolvedMemberExpr* expr) {
+    if (CanIgnoreCurrentASTNode())
+      return true;
+    // getBase() requires an explicit base; an implicit 'this->' access is on
+    // the class being analyzed anyway.
+    if (expr->isImplicitAccess())
+      return true;
+
+    const Expr* base_expr = expr->getBase();
+    if (base_expr->isTypeDependent())
+      return true;
+    ReportExprUse(CurrentLoc(), base_expr, DerefKind::RemoveRefsAndPtr);
     return true;
   }
 
@@ -2041,8 +2078,7 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     if (CanIgnoreCurrentASTNode())
       return true;
 
-    ReportTypeUse(CurrentLoc(), GetTypeOf(expr->getLHS()),
-                  DerefKind::RemoveRefsAndPtr);
+    ReportExprUse(CurrentLoc(), expr->getLHS(), DerefKind::RemoveRefsAndPtr);
     return true;
   }
 
@@ -2065,8 +2101,8 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
       // If the term expression is pointer-typed we need the full types for
       // pointer arithmetic.
       const Type* type = GetTypeOf(term);
-      if (type->isPointerType()) {
-        ReportTypeUse(GetLocation(term), type, DerefKind::RemoveRefsAndPtr);
+      if (type->isPointerType() || type->isArrayType()) {
+        ReportExprUse(GetLocation(term), term, DerefKind::RemoveRefsAndPtr);
       }
     }
 
@@ -2835,8 +2871,7 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
       const Expr* arg_expr = expr->getArgumentExpr()->IgnoreParenImpCasts();
       // This reports even if the expr ends up not being a reference, but
       // that's ok (if potentially redundant).
-      ReportTypeUse(GetLocation(arg_expr), GetTypeOf(arg_expr),
-                    DerefKind::RemoveRefs);
+      ReportExprUse(GetLocation(arg_expr), arg_expr, DerefKind::RemoveRefs);
     }
     return true;
   }
@@ -2851,12 +2886,11 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
       return true;
 
     if (const Expr* owner_expr = GetFirstClassArgument(expr)) {
-      const Type* owner_type = GetTypeOf(owner_expr->IgnoreParenImpCasts());
       // Note we report the type use is the location of owner_expr
       // (the 'a' in 'a << b' or the 'MACRO' in 'MACRO << b'), rather
       // than our location (which is the '<<').  That way, we properly
       // situate the owner when it's a macro.
-      ReportTypeUse(GetLocation(owner_expr), owner_type, DerefKind::RemoveRefs);
+      ReportExprUse(GetLocation(owner_expr), owner_expr, DerefKind::RemoveRefs);
     }
     return true;
   }
@@ -2868,10 +2902,12 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     if (CanIgnoreCurrentASTNode())
       return true;
 
-    const Expr* delete_arg = expr->getArgument()->IgnoreParenImpCasts();
+    const Expr* delete_arg = expr->getArgument();
     // We always delete a pointer, so do one dereference to get the
     // actual type being deleted.
     const Type* delete_ptr_type = GetTypeOf(delete_arg);
+    // TODO(bolshakov): ReportExprUse? But currently, functions don't provide
+    // returned pointers.
     ReportTypeUse(CurrentLoc(), delete_ptr_type, DerefKind::RemoveRefsAndPtr);
 
     return true;
@@ -3175,7 +3211,11 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     if (IsProcessedOverloadLoc(CurrentLoc()))
       return true;
 
-    ReportDeclUse(CurrentLoc(), callee_for_use);
+    // If any of the argument types is provided and defined in the same file as
+    // the callee, the latter can be considered as a part of the "external
+    // interface" of the provided type, so it should not be reported too.
+    if (!IsFunctionProvidedByArgument(callee_for_use, calling_expr))
+      ReportDeclUse(CurrentLoc(), callee_for_use);
 
     return true;
   }
@@ -3489,6 +3529,85 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     return res;
   }
 
+  set<const Type*> GetProvidedTypeComponents(const Type* type) const {
+    set<const Type*> res;
+    const Type* desugared_until_typedef_or_tpl = Desugar(type);
+    if (const auto* typedef_type =
+            dyn_cast_or_null<TypedefType>(desugared_until_typedef_or_tpl)) {
+      const TypedefNameDecl* decl = typedef_type->getDecl();
+      res = GetProvidedTypes(decl->getUnderlyingType().getTypePtr(),
+                             GetLocation(decl));
+    } else if (const auto* tpl_spec =
+                   dyn_cast_or_null<TemplateSpecializationType>(
+                       desugared_until_typedef_or_tpl)) {
+      if (const TypeAliasTemplateDecl* decl =
+              GetAsTypeAliasTemplateDecl(tpl_spec)) {
+        res = GetAliasTemplateProvidedTypes(tpl_spec, decl);
+      }
+    }
+    InsertAllInto(static_cast<const Derived*>(this)->GetProvidedByTplArg(
+                      desugared_until_typedef_or_tpl),
+                  &res);
+    return res;
+  }
+
+  // If expr refers to a function call (probably, indirectly), this should
+  // give provided return types of that function. Besides, if expr involves
+  // a derived-to-base conversion, VisitCastExpr should report the derived type,
+  // and the derived type assuredly provides its bases.
+  set<const Type*> GetProvidedByExpr(const Expr* expr) const {
+    if (const auto* cast_expr = dyn_cast<CastExpr>(expr)) {
+      if (cast_expr->getCastKind() == clang::CK_DerivedToBase)
+        return {GetCanonicalType(cast_expr->getType().getTypePtr())};
+    }
+    expr = expr->IgnoreParenImpCasts();
+    if (const auto* call_expr = dyn_cast<CallExpr>(expr)) {
+      if (const FunctionDecl* callee = call_expr->getDirectCallee()) {
+        return Union(static_cast<const Derived*>(this)->GetProvidedByTplArg(
+                         callee, TypeOfParentIfMethod(call_expr), call_expr),
+                     GetProvidedTypesForFnReturn(callee));
+      }
+    } else if (const auto* decl_ref_expr = dyn_cast<DeclRefExpr>(expr)) {
+      if (const auto* var_decl = dyn_cast<VarDecl>(decl_ref_expr->getDecl())) {
+        // If the type is explicitly written in the variable declaration,
+        // don't consider the initializer.
+        if (!var_decl->getType()->getContainedDeducedType())
+          return set<const Type*>{};
+        // If the variable is in another header, the code should better not
+        // depend on how it is defined.
+        if (GetFileEntry(var_decl) != GetFileEntry(decl_ref_expr))
+          return set<const Type*>{};
+        // Initializer may be null at dependent range-based-for loop variable.
+        if (const Expr* initializer = var_decl->getInit())
+          return GetProvidedByExpr(initializer);
+      }
+    } else if (const auto* cond = dyn_cast<AbstractConditionalOperator>(expr)) {
+      return Union(GetProvidedByExpr(cond->getTrueExpr()),
+                   GetProvidedByExpr(cond->getFalseExpr()));
+    } else if (const auto* unary = dyn_cast<UnaryOperator>(expr)) {
+      return GetProvidedByExpr(unary->getSubExpr());
+    } else if (const auto* binary = dyn_cast<BinaryOperator>(expr)) {
+      if (binary->isCommaOp())
+        return GetProvidedByExpr(binary->getRHS());
+      return Union(GetProvidedByExpr(binary->getRHS()),
+                   GetProvidedByExpr(binary->getLHS()));
+    } else if (const auto* subscript = dyn_cast<ArraySubscriptExpr>(expr)) {
+      return GetProvidedByExpr(subscript->getBase());
+    } else if (const auto* opaque = dyn_cast<OpaqueValueExpr>(expr)) {
+      // Appears in BinaryConditionalOperator (GNU ?: extension) at least.
+      return GetProvidedByExpr(opaque->getSourceExpr());
+    } else if (const auto* bind_temp = dyn_cast<CXXBindTemporaryExpr>(expr)) {
+      // Appears when the function return type has a non-trivial destructor.
+      return GetProvidedByExpr(bind_temp->getSubExpr());
+    } else if (const auto* construct = dyn_cast<CXXConstructExpr>(expr)) {
+      // This handles implicit construction cases.
+      if (construct->getNumArgs() == 1) {
+        return GetProvidedByExpr(construct->getArg(0));
+      }
+    }
+    return set<const Type*>{};
+  }
+
   template <typename... Sets>
   ValueSaver<set<const Type*>> ScopedAdditionalBlockedTypes(
       Sets&&... additional_blocked_types) {
@@ -3688,7 +3807,10 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
 
     if (const auto* array_type = dyn_cast<ArrayType>(type)) {
       const Type* elem = array_type->getElementType().getTypePtr();
-      return ReportTypeUseInternal(used_loc, elem, blocked_types, deref_kind);
+      // Getting to array element type is equivalent to dereferencing a pointer.
+      // There are no arrays of references, so the new deref_kind is "none".
+      return ReportTypeUseInternal(used_loc, elem, blocked_types,
+                                   DerefKind::None);
     }
 
     // Map private types like __normal_iterator to their public counterpart.
@@ -3711,6 +3833,14 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
       VERRS(6) << "(For type " << PrintableType(type) << "):\n";
       IwyuBaseAstVisitor<Derived>::ReportDeclUse(used_loc, decl);
     }
+  }
+
+  void ReportExprUse(SourceLocation used_loc,
+                     const Expr* expr,
+                     DerefKind deref_kind) {
+    ValueSaver<set<const Type*>> blocked_types_guard =
+        ScopedAdditionalBlockedTypes(GetProvidedByExpr(expr));
+    ReportTypeUse(used_loc, GetTypeOf(expr), deref_kind);
   }
 
   void ReportWrittenTypeAlias(const Type* type) {
@@ -3770,6 +3900,40 @@ class IwyuBaseAstVisitor : public BaseAstVisitor<Derived> {
     if (this->getDerived().SourceOrTargetTypeIsProvided(current_ast_node()))
       return;
     ReportTypeUse(CurrentLoc(), expr->getType().getTypePtr(), DerefKind::None);
+  }
+
+  bool IsFunctionProvidedByArgument(const FunctionDecl* callee,
+                                    const Expr* calling_expr) const {
+    // GetDefinitionAsWritten here is mainly to get the template pattern from
+    // an instantiated function so as to have placeholders (:N) instead of
+    // substituted template arguments in 'name'.
+    const NamedDecl* defn = GetDefinitionAsWritten(callee);
+    string name = GetWrittenQualifiedNameAsString(defn, /*with_fn_args=*/true);
+    // If the function has an explicit mapping, it should rather be reported
+    // because the fact that it is declared in the same header as its argument
+    // type may be just an implementation detail. See
+    // https://discourse.llvm.org/t/should-stacktrace-provide-string/89605.
+    if (!GlobalIncludePicker().GetCandidateHeadersForSymbol(name).empty())
+      return false;
+    if (const auto* call_expr = dyn_cast_or_null<CallExpr>(calling_expr)) {
+      OptionalFileEntryRef fn_file = GetFileEntry(defn);
+      for (const Expr* arg : call_expr->arguments()) {
+        // Probably, all the argument type components should be enumerated, but
+        // I (bolshakov) decided to be conservative and to consider only the
+        // dereferenced canonical type. Expression type is always dereferenced.
+        const Type* canonical = GetCanonicalType(arg->getType().getTypePtr());
+        if (GetFileEntry(TypeToDeclAsWritten(canonical)) != fn_file)
+          continue;
+        if (blocked_types_.count(canonical))
+          return true;
+        if (GetProvidedByExpr(arg).count(canonical))
+          return true;
+        const Type* arg_type = RemoveReferenceAsWritten(GetTypeOf(arg));
+        if (GetProvidedTypeComponents(arg_type).count(canonical))
+          return true;
+      }
+    }
+    return false;
   }
 
   // Do not add any variables here!  If you do, they will not be shared
@@ -4094,7 +4258,9 @@ class InstantiatedTemplateVisitor
                                          const Expr* /*calling_expr*/) {
     if (!callee || CanIgnoreCurrentASTNode() || CanIgnoreDecl(callee))
       return true;
-    if (!IsTemplatizedFunctionDecl(callee) && !IsTemplatizedType(parent_type))
+    const Type* deref_type =
+        parent_type ? RemovePointersAndReferences(parent_type) : nullptr;
+    if (!IsTemplatizedFunctionDecl(callee) && !IsTemplatizedType(deref_type))
       return true;
     return TraverseExpandedTemplateFunctionHelper(callee);
   }
@@ -4441,7 +4607,7 @@ class InstantiatedTemplateVisitor
     TraverseDataAndTypeMembersOfClassHelper(type);
   }
 
-  set<const Type*> GetProvidedByTplArg(const Type*) {
+  set<const Type*> GetProvidedByTplArg(const Type*) const {
     // Already inside template instantiation analysis. Types provided
     // by template arguments should be in 'blocked_types_' set.
     return set<const Type*>{};
@@ -4449,7 +4615,7 @@ class InstantiatedTemplateVisitor
 
   set<const Type*> GetProvidedByTplArg(const FunctionDecl*,
                                        const Type*,
-                                       const Expr*) {
+                                       const Expr*) const {
     return set<const Type*>{};
   }
 
@@ -5696,12 +5862,14 @@ class IwyuAstConsumer
     }
 
     if (!InImplicitCode(current_ast_node())) {
-      size_t num_written_args = type->template_arguments().size();
-      if (num_written_args < GetTplParamNumberWithoutPack(tpl)) {
+      const optional<unsigned> num_written_args =
+          GetNumWrittenTplArgs(type->template_arguments());
+      if (num_written_args &&
+          *num_written_args < GetTplParamNumberWithoutPack(tpl)) {
         // If the type as-written makes use of default arguments, select exactly
         // that redeclaration which specifies the first default argument used.
         ReportDeclForwardDeclareUse(
-            CurrentLoc(), GetRedeclSpecifyingDefArg(num_written_args, tpl));
+            CurrentLoc(), GetRedeclSpecifyingDefArg(*num_written_args, tpl));
       } else if (can_fwd_decl || type->isTypeAlias()) {
         // TODO: instead of GetIndependentRedecl call, figure out how to print
         // a fwd-decl without default arguments if there isn't any.
@@ -5785,13 +5953,16 @@ class IwyuAstConsumer
     if (!callee || CanIgnoreCurrentASTNode() || CanIgnoreDecl(callee))
       return true;
 
-    if (!IsTemplatizedFunctionDecl(callee) && !IsTemplatizedType(parent_type))
+    const Type* deref_type =
+        parent_type ? RemovePointersAndReferences(parent_type) : nullptr;
+
+    if (!IsTemplatizedFunctionDecl(callee) && !IsTemplatizedType(deref_type))
       return true;
 
     TemplateInstantiationData data = GetTplInstData(callee, calling_expr);
 
     if (parent_type) {  // means we're a method of a class
-      InsertInto(GetTplInstData(parent_type), &data);
+      InsertInto(GetTplInstData(deref_type), &data);
       InsertAllInto(GetProvidedTypeComponents(parent_type),
                     &data.provided_types);
     }
@@ -5841,10 +6012,11 @@ class IwyuAstConsumer
 
   set<const Type*> GetProvidedByTplArg(const FunctionDecl* callee,
                                        const Type* parent_type,
-                                       const Expr* calling_expr) {
+                                       const Expr* calling_expr) const {
     set<const Type*> ret = GetTplInstData(callee, calling_expr).provided_types;
     if (parent_type) {
-      InsertAllInto(GetTplInstData(parent_type).provided_types, &ret);
+      const Type* deref_type = RemovePointersAndReferences(parent_type);
+      InsertAllInto(GetTplInstData(deref_type).provided_types, &ret);
       InsertAllInto(GetProvidedTypeComponents(parent_type), &ret);
     }
     return ret;
@@ -5855,9 +6027,10 @@ class IwyuAstConsumer
     CHECK_(expr);
     const Type* type = GetCanonicalType(GetTypeOf(expr));
     if (expr->getConstructor()->isCopyOrMoveConstructor()) {
-      const Type* source_type =
-          GetTypeOf(expr->getArg(0)->IgnoreParenImpCasts());
+      const Type* source_type = GetTypeOf(expr->getArg(0));
       if (GetProvidedTypeComponents(source_type).count(type))
+        return true;
+      if (GetProvidedByExpr(expr->getArg(0)).count(type))
         return true;
     }
 
@@ -5904,26 +6077,6 @@ class IwyuAstConsumer
           .FileInfoFor(parent_file)
           ->ReportKnownDesiredFile(current_file);
     }
-  }
-
-  set<const Type*> GetProvidedTypeComponents(const Type* type) const {
-    set<const Type*> res;
-    const Type* desugared_until_typedef_or_tpl = Desugar(type);
-    if (const auto* typedef_type =
-            dyn_cast_or_null<TypedefType>(desugared_until_typedef_or_tpl)) {
-      const TypedefNameDecl* decl = typedef_type->getDecl();
-      res = GetProvidedTypes(decl->getUnderlyingType().getTypePtr(),
-                             GetLocation(decl));
-    } else if (const auto* tpl_spec =
-                   dyn_cast_or_null<TemplateSpecializationType>(
-                       desugared_until_typedef_or_tpl)) {
-      if (const TypeAliasTemplateDecl* decl =
-              GetAsTypeAliasTemplateDecl(tpl_spec)) {
-        res = GetAliasTemplateProvidedTypes(tpl_spec, decl);
-      }
-    }
-    InsertAllInto(GetProvidedByTplArg(desugared_until_typedef_or_tpl), &res);
-    return res;
   }
 
   void CollectProvidedByDefaultTplArg(SourceLocation template_loc,
@@ -5992,6 +6145,11 @@ class IwyuAstConsumer
         decl, calling_expr,
         [this](const Type* type) { return GetProvidedTypeComponents(type); });
     CollectProvidedByDefaultTplArg(decl->getLocation(), &ret);
+
+    if (const auto* call_expr = dyn_cast_or_null<CallExpr>(calling_expr)) {
+      for (const Expr* arg : call_expr->arguments())
+        InsertAllInto(GetProvidedByExpr(arg), &ret.provided_types);
+    }
     return ret;
   }
 

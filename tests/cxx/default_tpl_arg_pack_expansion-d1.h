@@ -1,4 +1,4 @@
-//===--- foo.h - iwyu test ------------------------------------------------===//
+//===--- default_tpl_arg_pack_expansion-d1.h - test input file for iwyu ---===//
 //
 //                     The LLVM Compiler Infrastructure
 //
@@ -7,6 +7,4 @@
 //
 //===----------------------------------------------------------------------===//
 
-struct Foo {
-  friend bool operator==(Foo const&, Foo const&);
-};
+#include "tests/cxx/default_tpl_arg_pack_expansion-i2.h"

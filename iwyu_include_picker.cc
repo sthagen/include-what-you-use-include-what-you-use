@@ -37,7 +37,6 @@
 #include "iwyu_verrs.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Casting.h"
@@ -1748,13 +1747,19 @@ void IncludePicker::MarkVisibility(VisibilityMap* map,
                                    IncludeVisibility visibility) {
   CHECK_(!has_called_finalize_added_include_lines_ && "Can't mutate anymore");
 
-  // insert() leaves any old value alone, and only inserts if the key is new.
-  map->insert(make_pair(key, visibility));
-  CHECK_((*map)[key] == visibility)
-      << " Same file seen with two different visibilities: "
-      << key
-      << " Old vis: " << (*map)[key]
-      << " New vis: " << visibility;
+  auto result = map->insert(make_pair(key, visibility));
+  if (!result.second && result.first->second != visibility) {
+    // Same file seen with two different visibilities. Mappings are added in
+    // order (internal mappings first, then --mapping_file in command-line
+    // order) and the last one wins. Warn, since the earlier mapping is now
+    // ineffective.
+    VERRS(0) << "warning: header " << key
+             << " has conflicting visibilities ("
+             << YAMLQuoted(result.first->second) << " vs "
+             << YAMLQuoted(visibility) << "); using "
+             << YAMLQuoted(visibility) << "\n";
+    result.first->second = visibility;
+  }
 }
 
 // AddDirectInclude lets us use some hard-coded rules to add filepath
@@ -1777,17 +1782,15 @@ void IncludePicker::AddDirectInclude(const string& includer_filepath,
   const pair<string, string> key(includer_filepath, includee_filepath);
   includer_and_includee_to_include_as_written_[key] = quoted_include_as_written;
 
-  // Mark the clang fake-file "<built-in>" as private, so we never try
-  // to map anything to it.
-  if (includer_filepath == "<built-in>")
-    MarkIncludeAsPrivate("\"<built-in>\"");
-
   // Automatically mark files in foo/internal/bar as private, and map them.
   // Then say that everyone else in foo/.* is a friend, who is allowed to
   // include the otherwise-private header.
+  // Skip this when the includer is a clang special file like <built-in>,
+  // which includes the main file: a mapping to it can't be #included.
   const size_t internal_pos = quoted_includee.find("internal/");
   if (internal_pos != string::npos &&
-      (internal_pos == 0 || quoted_includee[internal_pos - 1] == '/')) {
+      (internal_pos == 0 || quoted_includee[internal_pos - 1] == '/') &&
+      !IsSpecialFilenameOrStdin(includer_filepath)) {
     MarkIncludeAsPrivate(quoted_includee);
     // The second argument here is a regex for matching a quoted
     // filepath.  We get the opening quote from quoted_includee, and

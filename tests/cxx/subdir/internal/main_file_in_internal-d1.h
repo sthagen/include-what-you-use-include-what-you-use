@@ -1,4 +1,4 @@
-//===--- bar.h - iwyu test ------------------------------------------------===//
+//===--- main_file_in_internal-d1.h - test input file for iwyu ------------===//
 //
 //                     The LLVM Compiler Infrastructure
 //
@@ -7,6 +7,4 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "foo.h"
-
-Foo getFoo();
+struct Widget {};
